@@ -61,7 +61,7 @@ except ImportError:
 # ╚══════════════════════════════════════════════════════════════════════════╝
 
 c_sAppName          = "wikiCheck"
-c_sVersion          = "1.5"
+c_sVersion          = "1.6"
 c_sUserAgent        = f"{c_sAppName}/{c_sVersion} (public research tool; no key required)"
 c_sOutputExt        = ".htm"
 c_nDelaySecs        = 1.0
@@ -75,6 +75,8 @@ c_iMaxSections      = 25
 c_iMaxFacts         = 3
 c_iMaxArxiv         = 8
 c_iMaxArchive       = 6
+c_iMaxOpenAlex      = 8    # open-access academic papers with PDF links
+c_iMaxGutendex      = 6    # Project Gutenberg public-domain books with PDF links
 
 # Minimum similarity score to accept a Wikidata candidate
 c_nWdMinScore       = 0.55
@@ -561,6 +563,90 @@ def searchInternetArchive(sQuery):
     return safeFetchJson(sUrl).get("response", {}).get("docs", [])
 
 
+def searchOpenAlex(sQuery):
+    """
+    Search OpenAlex for open-access academic works that have a direct PDF link.
+    OpenAlex is a free, keyless scholarly knowledge graph covering 200M+ works.
+    We request only open-access records and prefer those with a pdf_url.
+    The User-Agent identifies the tool; no API key or account is needed.
+    """
+    sUrl = (
+        "https://api.openalex.org/works"
+        f"?search={urllib.parse.quote(sQuery)}"
+        f"&filter=open_access.is_oa:true"
+        f"&per-page={c_iMaxOpenAlex}"
+        f"&sort=relevance_score:desc"
+        f"&select=title,doi,publication_year,authorships,"
+        f"best_oa_location,open_access,primary_location"
+    )
+    dResult = safeFetchJson(sUrl)
+    lWorks  = dResult.get("results", [])
+    lOut    = []
+    for dWork in lWorks:
+        sTitle    = (dWork.get("title") or "").strip()
+        sYear     = str(dWork.get("publication_year") or "")
+        sDoi      = dWork.get("doi") or ""
+        lAuthors  = [
+            dA.get("author", {}).get("display_name", "")
+            for dA in (dWork.get("authorships") or [])[:4]
+            if dA.get("author", {}).get("display_name")
+        ]
+        # Prefer best_oa_location; fall back to open_access.oa_url
+        dBestOa   = dWork.get("best_oa_location") or {}
+        sPdfUrl   = dBestOa.get("pdf_url") or ""
+        sLandUrl  = dBestOa.get("landing_page_url") or ""
+        if not sPdfUrl:
+            sPdfUrl = (dWork.get("open_access") or {}).get("oa_url") or ""
+        if sTitle:
+            lOut.append({
+                "title":   sTitle,
+                "authors": lAuthors,
+                "year":    sYear,
+                "doi":     sDoi,
+                "pdfUrl":  sPdfUrl,
+                "landUrl": sLandUrl,
+            })
+    # Sort: entries with direct PDF URLs first
+    lOut.sort(key=lambda d: (0 if d["pdfUrl"] else 1))
+    return lOut
+
+
+def searchGutendex(sQuery):
+    """
+    Search Project Gutenberg via Gutendex — a free, keyless REST API.
+    Returns public-domain books with direct download links including PDF.
+    Useful for subjects with significant public-domain literary or
+    biographical coverage (classic authors, historical figures, events).
+    """
+    sUrl = (
+        "https://gutendex.com/books/"
+        f"?search={urllib.parse.quote(sQuery)}"
+        f"&mime_type=application%2Fpdf"   # prefer records that have a PDF
+    )
+    lBooks = safeFetchJson(sUrl).get("results", [])
+    lOut   = []
+    for dBook in lBooks[:c_iMaxGutendex]:
+        sTitle   = (dBook.get("title") or "").strip()
+        lAuthors = [
+            a.get("name","") for a in (dBook.get("authors") or [])
+        ]
+        dFormats = dBook.get("formats") or {}
+        # Look for a PDF download URL in the formats dict
+        sPdfUrl  = ""
+        for sKey, sVal in dFormats.items():
+            if "pdf" in sKey.lower() and sVal:
+                sPdfUrl = sVal; break
+        sReadUrl = dFormats.get("text/html", "") or dFormats.get("text/plain; charset=utf-8", "")
+        if sTitle:
+            lOut.append({
+                "title":   sTitle,
+                "authors": lAuthors,
+                "pdfUrl":  sPdfUrl,
+                "readUrl": sReadUrl,
+            })
+    return lOut
+
+
 def isCategoryScientific(lCategories):
     sCatText = " ".join(lCategories).lower()
     return any(sKw in sCatText for sKw in c_lSciCatKeywords)
@@ -877,24 +963,90 @@ def emitBookTable(lH, lBookList):
 
 
 def emitPapers(lH, lArxiv):
-    lH.append('<section id="papers"><h2>Research Papers</h2>')
-    lH.append('<p class="meta">From arXiv preprint server (open access).</p>')
+    lH.append('<section id="papers"><h2>Research Papers (arXiv)</h2>')
+    lH.append('<p class="meta">From arXiv preprint server. '
+              'PDF links open the full paper directly.</p>')
     for dP in lArxiv:
         sPTitle  = dP.get("title", "")
         sAuthors = "; ".join(dP.get("authors", [])[:4])
         sSummary = dP.get("summary", "")[:300]
         sPLink   = dP.get("link", "")
         sPubl    = dP.get("published", "")
+        # Derive direct PDF URL from abs URL: /abs/ → /pdf/
+        sPdfLink = re.sub(r"arxiv\.org/abs/", "arxiv.org/pdf/", sPLink) if sPLink else ""
         lH.append('<div class="paper-item">')
-        lH.append(f'<p class="paper-title"><a href="{he(sPLink)}">{he(sPTitle)}</a></p>'
-                  if sPLink else f'<p class="paper-title">{he(sPTitle)}</p>')
+        if sPLink:
+            lH.append(f'<p class="paper-title"><a href="{he(sPLink)}">{he(sPTitle)}</a></p>')
+        else:
+            lH.append(f'<p class="paper-title">{he(sPTitle)}</p>')
         if sAuthors or sPubl:
             lH.append(f'<p class="paper-meta">{he(sAuthors)}'
-                      + (f' &bull; {he(sPubl)}' if sPubl else "") + "</p>")
+                      + (f' &bull; {he(sPubl)}' if sPubl else "")
+                      + (f' &bull; <a href="{he(sPdfLink)}">PDF &#8599;</a>' if sPdfLink else "")
+                      + "</p>")
         if sSummary:
             lH.append(f'<p class="paper-summary">{he(sSummary)}&hellip;</p>')
         lH.append("</div>")
     lH.append("</section>")
+
+
+def emitOpenAlexDocs(lH, lDocs):
+    lH.append('<section id="oadocs"><h2>Open Access Documents</h2>')
+    lH.append('<p class="meta">From OpenAlex. All records are open access; '
+              'PDF links open the full document directly where available.</p>')
+    for dDoc in lDocs:
+        sTitle   = dDoc.get("title", "")
+        sAuthors = "; ".join(dDoc.get("authors", []))
+        sYear    = dDoc.get("year", "")
+        sPdfUrl  = dDoc.get("pdfUrl", "")
+        sLandUrl = dDoc.get("landUrl", "")
+        sDoi     = dDoc.get("doi", "")
+        lH.append('<div class="paper-item">')
+        # Title linked to PDF if available, else to landing page, else plain
+        if sPdfUrl:
+            lH.append(f'<p class="paper-title">'
+                      f'<a href="{he(sPdfUrl)}">{he(sTitle)}</a></p>')
+        elif sLandUrl:
+            lH.append(f'<p class="paper-title">'
+                      f'<a href="{he(sLandUrl)}">{he(sTitle)}</a></p>')
+        else:
+            lH.append(f'<p class="paper-title">{he(sTitle)}</p>')
+        # Meta line: authors, year, PDF badge, DOI
+        lMeta = []
+        if sAuthors: lMeta.append(he(sAuthors))
+        if sYear:    lMeta.append(he(sYear))
+        if sPdfUrl:  lMeta.append(f'<a href="{he(sPdfUrl)}">&#128196; PDF</a>')
+        if sLandUrl and not sPdfUrl:
+            lMeta.append(f'<a href="{he(sLandUrl)}">Full text &#8599;</a>')
+        if sDoi:
+            lMeta.append(f'<a href="{he(sDoi)}">DOI &#8599;</a>')
+        if lMeta:
+            lH.append(f'<p class="paper-meta">{" &bull; ".join(lMeta)}</p>')
+        lH.append("</div>")
+    lH.append("</section>")
+
+
+def emitGutendexBooks(lH, lBooks):
+    lH.append('<section id="gutenberg"><h2>Project Gutenberg</h2>')
+    lH.append('<p class="meta">Public-domain books from Project Gutenberg. '
+              'PDF links download the full text.</p>')
+    lH += ['<table class="data-table"><thead><tr>',
+           '<th scope="col">Title</th>',
+           '<th scope="col">Author(s)</th>',
+           '<th scope="col">Formats</th>',
+           '</tr></thead><tbody>']
+    for dBook in lBooks:
+        sTitle   = dBook.get("title", "")
+        sAuthors = "; ".join(dBook.get("authors", []))
+        sPdfUrl  = dBook.get("pdfUrl", "")
+        sReadUrl = dBook.get("readUrl", "")
+        lLinks   = []
+        if sPdfUrl:  lLinks.append(f'<a href="{he(sPdfUrl)}">PDF</a>')
+        if sReadUrl: lLinks.append(f'<a href="{he(sReadUrl)}">Read online</a>')
+        sLinks = " &bull; ".join(lLinks) if lLinks else "—"
+        lH.append(f"<tr><td>{he(sTitle)}</td><td>{he(sAuthors)}</td>"
+                  f"<td>{sLinks}</td></tr>")
+    lH.append("</tbody></table></section>")
 
 
 def emitArchive(lH, lArchive):
@@ -928,7 +1080,7 @@ def emitOtherWiki(lH, lOpenSearchResults, sExtract):
 
 
 def emitSources(lH, sWikiUrl, sTitle, sDdgAbstractUrl="",
-                bArxiv=False, bArchive=False):
+                bArxiv=False, bOaDocs=False, bGutenberg=False, bArchive=False):
     lH.append('<section id="sources"><h2>Sources</h2><ul>')
     if sWikiUrl:
         lH.append(f'<li><a href="{he(sWikiUrl)}">Wikipedia: {he(sTitle)}</a></li>')
@@ -938,7 +1090,12 @@ def emitSources(lH, sWikiUrl, sTitle, sDdgAbstractUrl="",
     lH.append('<li><a href="https://duckduckgo.com/">DuckDuckGo Instant Answers</a> (related topics)</li>')
     lH.append('<li><a href="https://openlibrary.org/">Open Library</a> (books)</li>')
     if bArxiv:
-        lH.append('<li><a href="https://arxiv.org/">arXiv</a> (research papers)</li>')
+        lH.append('<li><a href="https://arxiv.org/">arXiv</a> (research papers with PDF links)</li>')
+    if bOaDocs:
+        lH.append('<li><a href="https://openalex.org/">OpenAlex</a> (open access documents with PDF links)</li>')
+    if bGutenberg:
+        lH.append('<li><a href="https://www.gutenberg.org/">Project Gutenberg</a> via '
+                  '<a href="https://gutendex.com/">Gutendex API</a> (public domain books with PDF links)</li>')
     if bArchive:
         lH.append('<li><a href="https://archive.org/">Internet Archive</a> (archived materials)</li>')
     lH.append("</ul></section>")
@@ -964,7 +1121,7 @@ def buildReport(
     lOpenSearchResults, lSections, lCategories,
     bWikiFound,
     lFacts, dRaw, sEntityType,
-    dDdg, lBooks, lArxiv, lArchive
+    dDdg, lBooks, lArxiv, lArchive, lOaDocs, lGutenberg
 ):
     sTitle       = sWikiTitle or sResolvedName or sQuery
     sDescription = sWikiDescription or dDdg.get("Heading", "")
@@ -1019,7 +1176,9 @@ def buildReport(
     if lRelated:                          lToc.append(("related",    "Related Topics"))
     if lByPerson or lAboutPerson or lFlatBooks:
         lToc.append(("books", "Books"))
-    if lArxivFilt:                        lToc.append(("papers",     "Research Papers"))
+    if lArxivFilt:                        lToc.append(("papers",     "Research Papers (arXiv)"))
+    if lOaDocs:                           lToc.append(("oadocs",     "Open Access Documents"))
+    if lGutenberg:                        lToc.append(("gutenberg",  "Project Gutenberg"))
     if lArchive:                          lToc.append(("archive",    "Archived Materials"))
     if len(lOpenSearchResults) > 1:       lToc.append(("also",       "Other Wikipedia Results"))
     lToc.append(("sources", "Sources"))
@@ -1056,13 +1215,16 @@ def buildReport(
         lH.append("</section>")
 
     if lArxivFilt: emitPapers(lH, lArxivFilt)
+    if lOaDocs:    emitOpenAlexDocs(lH, lOaDocs)
+    if lGutenberg: emitGutendexBooks(lH, lGutenberg)
     if lArchive:   emitArchive(lH, lArchive)
 
     if len(lOpenSearchResults) > 1:
         emitOtherWiki(lH, lOpenSearchResults, sExtract)
 
     emitSources(lH, sWikiUrl, sTitle, sDdgAbstractUrl,
-                bArxiv=bool(lArxivFilt), bArchive=bool(lArchive))
+                bArxiv=bool(lArxivFilt), bOaDocs=bool(lOaDocs),
+                bGutenberg=bool(lGutenberg), bArchive=bool(lArchive))
     emitFooter(lH)
     return "\n".join(lH)
 
@@ -1085,9 +1247,10 @@ def main():
 
     sQuery = " ".join(sys.argv[1:])
     print(f"{c_sAppName} v{c_sVersion}: researching: {sQuery}")
-    print("  Resolution: Wikipedia OpenSearch → Wikidata → DuckDuckGo")
+    print("  Resolution loop: OpenSearch → DuckDuckGo → Wikidata → full-text")
+    print("  Every resolved name is fed back to Wikipedia before moving on.")
 
-    # ── Pipeline state ─────────────────────────────────────────────────────
+    # ── Shared pipeline state ───────────────────────────────────────────────
     bWikiFound        = False
     lOpenSearchResults= []
     sWikiTitle        = ""
@@ -1098,98 +1261,127 @@ def main():
     lSections         = []
     lCategories       = []
     dWikidata         = {}
-    sResolvedName     = ""   # canonical name from APIs; used for all queries
+    dDdg              = {}    # fetched early as a resolution source
+    sResolvedName     = ""    # canonical name propagated to all downstream queries
+
+    # ── Shared helper: attempt Wikipedia fetch for a given term ─────────────
+    # Called after any source resolves a name.  Updates shared state if an
+    # article is found.  No-op if Wikipedia is already found.
+    def tryWikipedia(sTerm, sSource):
+        nonlocal bWikiFound, lOpenSearchResults, sWikiTitle, sWikiDescription
+        nonlocal sWikiExtract, sThumbnail, sWikiUrl, lSections, lCategories
+        nonlocal sResolvedName
+        if bWikiFound or not sTerm or not sTerm.strip():
+            return
+        lResults = wikiOpenSearchResolve(sTerm)
+        pause()
+        if lResults:
+            sTop       = lResults[0][0]
+            sCanonical = resolveWikiTitle(sTop)
+            print(f"  Wikipedia via {sSource}: {sCanonical!r}")
+            lOpenSearchResults = lResults
+            sWikiTitle         = sCanonical
+            sResolvedName      = sCanonical
+            bWikiFound         = True
+            dArt               = fetchWikipediaArticle(sCanonical)
+            sWikiDescription   = dArt["sDescription"]
+            sWikiExtract       = dArt["sExtract"]
+            sThumbnail         = dArt["sThumbnail"]
+            sWikiUrl           = dArt["sWikiUrl"]
+            lSections          = dArt["lSections"]
+            lCategories        = dArt["lCategories"]
+        else:
+            pause(0)   # no extra delay; tryWikipedia already paused once
+
+    # Helper: fetch Wikipedia directly by title (bypasses OpenSearch).
+    # Used when a source gives us a Wikipedia URL rather than a search term.
+    def fetchWikipediaByTitle(sTitle, sSource):
+        nonlocal bWikiFound, lOpenSearchResults, sWikiTitle, sWikiDescription
+        nonlocal sWikiExtract, sThumbnail, sWikiUrl, lSections, lCategories
+        nonlocal sResolvedName
+        if bWikiFound or not sTitle:
+            return
+        sCanonical = resolveWikiTitle(sTitle)
+        print(f"  Wikipedia via {sSource} URL: {sCanonical!r}")
+        lOpenSearchResults = [(sCanonical, "", "")]
+        sWikiTitle         = sCanonical
+        sResolvedName      = sCanonical
+        bWikiFound         = True
+        dArt               = fetchWikipediaArticle(sCanonical)
+        sWikiDescription   = dArt["sDescription"]
+        sWikiExtract       = dArt["sExtract"]
+        sThumbnail         = dArt["sThumbnail"]
+        sWikiUrl           = dArt["sWikiUrl"]
+        lSections          = dArt["lSections"]
+        lCategories        = dArt["lCategories"]
+        pause()
 
     # ══════════════════════════════════════════════════════════════════════
-    # STEP 1: Wikipedia OpenSearch — primary resolution
-    #
-    # The full raw query goes directly to Wikipedia's OpenSearch engine,
-    # which is the same system that powers Wikipedia's own search box.
-    # It handles misspellings, mixed name+context queries, and returns
-    # the canonical Wikipedia article title as its top result.
+    # RESOLUTION STEP 1: Wikipedia OpenSearch with raw query
+    # The most direct path — handles most well-formed or lightly misspelled
+    # queries in one call.
     # ══════════════════════════════════════════════════════════════════════
-    print("  [1] Wikipedia OpenSearch resolution...")
-    lOpenSearchResults = wikiOpenSearchResolve(sQuery)
+    print("  [1] Wikipedia OpenSearch (raw query)...")
+    tryWikipedia(sQuery, "OpenSearch/raw query")
+
+    # ══════════════════════════════════════════════════════════════════════
+    # RESOLUTION STEP 2: DuckDuckGo
+    #
+    # Called early as a resolution source, not just for related topics.
+    # DuckDuckGo's Heading field gives the canonical subject name (e.g.
+    # "Srinivasa Ramanujan" for a query like "Ramanugen mathematician").
+    # Its AbstractURL often points directly to the Wikipedia article.
+    # Either result drives a second Wikipedia attempt if the first failed.
+    # ══════════════════════════════════════════════════════════════════════
+    print("  [2] DuckDuckGo resolution...")
+    dDdg = getDuckDuckGo(sQuery)
     pause()
 
-    if lOpenSearchResults:
-        sTopTitle  = lOpenSearchResults[0][0]
-        sCanonical = resolveWikiTitle(sTopTitle)
-        if sCanonical != sTopTitle:
-            print(f"  OpenSearch: {sTopTitle!r} → redirect → {sCanonical!r}")
-        else:
-            print(f"  OpenSearch resolved: {sCanonical!r}")
-        sWikiTitle    = sCanonical
-        sResolvedName = sCanonical
-        bWikiFound    = True
+    if not bWikiFound:
+        # Path A: DuckDuckGo gave a Wikipedia AbstractURL — fetch it directly
+        sDdgAbsUrl = dDdg.get("AbstractURL", "")
+        if sDdgAbsUrl and "wikipedia.org/wiki/" in sDdgAbsUrl:
+            sTitleFromUrl = urllib.parse.unquote(
+                sDdgAbsUrl.split("/wiki/", 1)[-1]
+            ).replace("_", " ").split("#")[0].strip()
+            fetchWikipediaByTitle(sTitleFromUrl, "DuckDuckGo AbstractURL")
 
-        print("  [2] Fetching Wikipedia article...")
-        dArt = fetchWikipediaArticle(sWikiTitle)
-        sWikiDescription = dArt["sDescription"]
-        sWikiExtract     = dArt["sExtract"]
-        sThumbnail       = dArt["sThumbnail"]
-        sWikiUrl         = dArt["sWikiUrl"]
-        lSections        = dArt["lSections"]
-        lCategories      = dArt["lCategories"]
-
-    else:
-        print("  OpenSearch: no results. Trying Wikipedia full-text search...")
-        lSearchResults = searchWikipedia(sQuery)
-        pause()
-        if lSearchResults:
-            sTopTitle  = lSearchResults[0].get("title","")
-            sCanonical = resolveWikiTitle(sTopTitle)
-            print(f"  Full-text search: {sCanonical!r}")
-            sWikiTitle    = sCanonical
-            sResolvedName = sCanonical
-            bWikiFound    = True
-            # Convert to OpenSearch-style list for the report
-            lOpenSearchResults = [(sCanonical, "", "")]
-
-            print("  [2] Fetching Wikipedia article...")
-            dArt = fetchWikipediaArticle(sWikiTitle)
-            sWikiDescription = dArt["sDescription"]
-            sWikiExtract     = dArt["sExtract"]
-            sThumbnail       = dArt["sThumbnail"]
-            sWikiUrl         = dArt["sWikiUrl"]
-            lSections        = dArt["lSections"]
-            lCategories      = dArt["lCategories"]
-        else:
-            print("  No Wikipedia results found.")
-            for _ in range(4): pause()
+        # Path B: DuckDuckGo gave a Heading — try OpenSearch with it
+        if not bWikiFound:
+            sDdgHeading = dDdg.get("Heading", "").strip()
+            if sDdgHeading:
+                if not sResolvedName:
+                    sResolvedName = sDdgHeading
+                print(f"  DuckDuckGo heading: {sDdgHeading!r}")
+                tryWikipedia(sDdgHeading, "DuckDuckGo Heading")
 
     # ══════════════════════════════════════════════════════════════════════
-    # STEP 3: Wikidata — structured facts
+    # RESOLUTION STEP 3: Wikidata
     #
-    # Search Wikidata using the resolved Wikipedia title when available
-    # (most precise), or the raw query as fallback.
-    # If Wikipedia gave us a title, we can also look up the Wikidata
-    # entity directly via the enwiki sitelink.
+    # Search Wikidata with the best available name.  Any new name Wikidata
+    # resolves (label or sitelink) is immediately fed back to Wikipedia.
     # ══════════════════════════════════════════════════════════════════════
-    print("  [3] Wikidata structured facts...")
+    print("  [3] Wikidata...")
 
     if bWikiFound:
-        # Direct lookup via sitelink — most precise path
+        # We have a Wikipedia title — look up Wikidata via sitelink (precise)
         dWikidata = getWikidataEntityByTitle(sWikiTitle)
         pause(c_nWdDelaySecs)
-
-    if not dWikidata:
-        # Wikidata entity search with the best available query term
+    else:
+        # Search Wikidata by label using best name available
         sWdQuery = sResolvedName if sResolvedName else sQuery
         print(f"  Wikidata entity search: {sWdQuery!r}")
         lWdMatches = searchWikidataEntities(sWdQuery)
         pause(c_nWdDelaySecs)
-
         if not lWdMatches and sWdQuery != sQuery:
-            # Widen to raw query as last resort
             lWdMatches = searchWikidataEntities(sQuery)
             pause(c_nWdDelaySecs)
 
         if lWdMatches:
-            # Pick the highest-scoring match by label similarity to resolved name
             sScoreTarget = sResolvedName or sQuery
             lScored = sorted(
-                [(strSim(sScoreTarget, m.get("label","")), m) for m in lWdMatches],
+                [(strSim(sScoreTarget, m.get("label","")), m)
+                 for m in lWdMatches],
                 key=lambda t: t[0], reverse=True
             )
             nBestScore, dBest = lScored[0]
@@ -1202,33 +1394,47 @@ def main():
                     dWikidata = getWikidataEntityByQid(sQid)
                     pause(c_nWdDelaySecs)
                     if not sResolvedName:
-                        sResolvedName = sWdLabel
-                    if not sWikiTitle:
-                        sWikiTitle    = sWdLabel
+                        sResolvedName    = sWdLabel
                     if not sWikiDescription:
                         sWikiDescription = sWdDesc
-                    # If this Wikidata entity has a Wikipedia sitelink we
-                    # haven't fetched yet, fetch it now
+
+                    # Sub-step 3a: try Wikipedia via Wikidata sitelink
+                    sLinked = getWikipediaTitleFromWikidataEntity(dWikidata)
+                    if sLinked:
+                        fetchWikipediaByTitle(sLinked, "Wikidata sitelink")
+
+                    # Sub-step 3b: if sitelink absent, try OpenSearch with
+                    # the Wikidata label — a new name the raw query didn't
+                    # surface
                     if not bWikiFound:
-                        sLinked = getWikipediaTitleFromWikidataEntity(dWikidata)
-                        if sLinked:
-                            sCanonical = resolveWikiTitle(sLinked)
-                            print(f"  Wikipedia via Wikidata sitelink: {sCanonical!r}")
-                            sWikiTitle    = sCanonical
-                            sResolvedName = sCanonical
-                            bWikiFound    = True
-                            dArt = fetchWikipediaArticle(sCanonical)
-                            sWikiDescription = dArt["sDescription"]
-                            sWikiExtract     = dArt["sExtract"]
-                            sThumbnail       = dArt["sThumbnail"]
-                            sWikiUrl         = dArt["sWikiUrl"]
-                            lSections        = dArt["lSections"]
-                            lCategories      = dArt["lCategories"]
+                        tryWikipedia(sWdLabel, "Wikidata label")
             else:
-                print(f"  Wikidata: best match score {nBestScore:.2f} below threshold; skipping.")
+                print(f"  Wikidata: best score {nBestScore:.2f} below threshold.")
         else:
             print("  Wikidata: no matches found.")
 
+    # ══════════════════════════════════════════════════════════════════════
+    # RESOLUTION STEP 4: Wikipedia full-text search (last resort)
+    #
+    # Broader than OpenSearch; covers article text and alternate titles.
+    # Takes the top result without a relevance check — at this point any
+    # Wikipedia article is better than none.
+    # ══════════════════════════════════════════════════════════════════════
+    if not bWikiFound:
+        print("  [4] Wikipedia full-text search (last resort)...")
+        lSearchResults = searchWikipedia(sResolvedName or sQuery)
+        pause()
+        if lSearchResults:
+            sTop       = lSearchResults[0].get("title","")
+            sCanonical = resolveWikiTitle(sTop)
+            print(f"  Full-text: {sCanonical!r}")
+            fetchWikipediaByTitle(sCanonical, "full-text search")
+            if not lOpenSearchResults:
+                lOpenSearchResults = [(sCanonical,"","")]
+        else:
+            print("  No Wikipedia article found by any method.")
+
+    # ── Entity type and structured facts ───────────────────────────────────
     if dWikidata:
         dRaw, sEntityType = extractWikidataFacts(dWikidata)
     else:
@@ -1236,31 +1442,43 @@ def main():
 
     if sEntityType == "generic" and isCategoryScientific(lCategories):
         sEntityType = "science"
-    print(f"  Entity type: {sEntityType}")
+    print(f"  Entity type : {sEntityType}")
     lFacts = buildFactsList(dRaw, sEntityType)
 
-    # ── Canonical resolved name for downstream queries ──────────────────
-    # At this point sResolvedName is the best canonical form available.
-    # It is used for all remaining API queries.
+    # ── Canonical resolved name summary ────────────────────────────────────
+    # sResolvedName is now the best canonical form from any source.
+    # All remaining queries use it.
+    sResolvedName = sResolvedName or sWikiTitle or sQuery
     print(f"  Resolved name: {sResolvedName!r}")
 
-    # ══════════════════════════════════════════════════════════════════════
-    # STEPS 4–6: remaining sources, all using the resolved canonical name
-    # ══════════════════════════════════════════════════════════════════════
-    print("  [4] DuckDuckGo instant answers...")
-    dDdg = getDuckDuckGo(sResolvedName or sQuery);  pause()
+    # ── Downstream sources — all use sResolvedName ─────────────────────────
+    # DuckDuckGo was already called for resolution; if it returned results
+    # using the raw query, re-query with the resolved name for a better
+    # abstract when the resolved name differs meaningfully from the query.
+    if sResolvedName and sResolvedName.lower() != sQuery.lower():
+        sDdgHeadingNow = dDdg.get("Heading","").strip()
+        if not sDdgHeadingNow or sDdgHeadingNow.lower() != sResolvedName.lower():
+            print(f"  Re-querying DuckDuckGo with resolved name...")
+            dDdg = getDuckDuckGo(sResolvedName)
+            pause()
 
     print("  [5] Open Library books...")
-    lBooks = searchOpenLibrary(sResolvedName or sQuery);  pause()
+    lBooks = searchOpenLibrary(sResolvedName);  pause()
 
     print("  [6] Additional sources...")
-    lArxiv, lArchive = [], []
+    lArxiv, lArchive, lOaDocs, lGutenberg = [], [], [], []
     if sEntityType in ("science","generic"):
         print("    arXiv...")
-        lArxiv = searchArxiv(sResolvedName or sQuery);  pause()
+        lArxiv = searchArxiv(sResolvedName);  pause()
     if sEntityType in ("event","work","org","generic"):
         print("    Internet Archive...")
-        lArchive = searchInternetArchive(sResolvedName or sQuery)
+        lArchive = searchInternetArchive(sResolvedName)
+
+    print("    OpenAlex (open access PDFs)...")
+    lOaDocs = searchOpenAlex(sResolvedName);  pause()
+
+    print("    Gutendex (Project Gutenberg PDFs)...")
+    lGutenberg = searchGutendex(sResolvedName);  pause()
 
     # ── Build and open report ──────────────────────────────────────────────
     print("  Building report...")
@@ -1271,7 +1489,7 @@ def main():
         lOpenSearchResults, lSections, lCategories,
         bWikiFound,
         lFacts, dRaw, sEntityType,
-        dDdg, lBooks, lArxiv, lArchive
+        dDdg, lBooks, lArxiv, lArchive, lOaDocs, lGutenberg
     )
 
     sOutFile = os.path.join(os.getcwd(), sanitizeFilename(sQuery) + c_sOutputExt)
