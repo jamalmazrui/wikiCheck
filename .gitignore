@@ -1,0 +1,51 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+
+# Virtual environments
+venv/
+env/
+.venv/
+.env/
+
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+
+# Generated HTML reports (output files produced at runtime)
+*.htm
+*.html
+
+# Distribution / packaging
+*.egg-info/
+*.egg
+dist/
+wheels/
+
+# Test and coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs
+*.log
+
+# Secrets (should never be needed — wikiCheck uses no API keys)
+.env
+*.key
+*.pem
+secrets.py
